@@ -137,8 +137,8 @@ class WorkerForm(Form):
     def WorkerRunWorkerCompleted(self, sender, e):
         #print "Thread completed"
         if not e.Error:
-            if e.Result.failed_or_skipped or e.Result.show_report:
-                result = MessageBox.Show(e.Result.report_text + "\n\nWould you like to see a detailed report of the failed or skipped files?", "View full report?", MessageBoxButtons.YesNo)
+            if e.Result.failed_or_skipped or e.Result.show_report or self.logger.ToArray():
+                result = MessageBox.Show(e.Result.report_text + "\n\nWould you like to see the detailed report? It lists every book that was moved, copied, skipped or failed.", "View full report?", MessageBoxButtons.YesNo)
                 if result == DialogResult.Yes:
                     self.show_report()
             else:

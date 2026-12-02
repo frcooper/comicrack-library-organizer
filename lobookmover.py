@@ -434,7 +434,18 @@ class BookMover(object):
             self.logger.Add("Failed", self.report_book_name, ",".join(book_to_move.failed_fields) + failed_report_verb + " empty. " + ModeText.get_mode_past(self.profile.Mode) + " to " + full_path)
             return MoveResult.Failed
 
+        self.log_success(book, result, full_path)
         return result
+
+
+    def log_success(self, book, result, full_path):
+        """Adds a moved, copied or created book to the report. Simulate mode logs its own entries in move_book."""
+        if result is not MoveResult.Success or self.profile.Mode == Mode.Simulate:
+            return
+        if book.FilePath:
+            self.logger.Add(ModeText.get_mode_past(self.profile.Mode), self.report_book_name, "to: " + full_path)
+        else:
+            self.logger.Add("Created image", full_path, "for: " + self.report_book_name)
 
 
     def process_duplicate_book(self, book_to_move):
@@ -538,7 +549,7 @@ class BookMover(object):
             self.logger.Add("Failed", self.report_book_name, ",".join(book_to_move.failed_fields) + failed_report_verb + " empty. " + ModeText.get_mode_present(self.profile.Mode) + " to " + full_path)
             return MoveResult.Failed
 
-
+        self.log_success(book, result, full_path)
         return result
 
 
@@ -1096,6 +1107,7 @@ class UndoMover(BookMover):
                 File.Move(book.FilePath, path)
                 book.FilePath = path
 
+            self.logger.Add("moved", self.report_book_name, "back to: " + path)
             return MoveResult.Success
 
         except Exception, ex:

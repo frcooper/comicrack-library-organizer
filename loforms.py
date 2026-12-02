@@ -661,7 +661,8 @@ class ReportForm(Form):
         self.DataGrid.AllowUserToResizeRows = False
         self.DataGrid.AllowUserToResizeColumns = False
         self.DataGrid.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Right
-        self.DataGrid.AutoSizeRowsMode = System.Windows.Forms.DataGridViewAutoSizeRowsMode.AllCells
+        # Only size the rows on screen: a report can list every book in a big run.
+        self.DataGrid.AutoSizeRowsMode = System.Windows.Forms.DataGridViewAutoSizeRowsMode.DisplayedCells
 
         
         self.Controls.Add(self.DataGrid)
@@ -687,7 +688,7 @@ class ReportForm(Form):
         
     def CheckDataGrid(self):
         for row in self.DataGrid.Rows:
-            if row.Cells[1].Value == "Failed":
+            if unicode(row.Cells[2].Value).startswith("Failed"):
                 row.DefaultCellStyle.ForeColor = System.Drawing.Color.Red
         
 
