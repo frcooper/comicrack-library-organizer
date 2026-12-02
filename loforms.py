@@ -658,6 +658,7 @@ class ReportForm(Form):
         self.DataGrid.Columns.Add(MessageColumn)
         self.DataGrid.RowHeadersVisible = False
         self.DataGrid.ReadOnly = True
+        self.DataGrid.AllowUserToAddRows = False
         self.DataGrid.AllowUserToResizeRows = False
         self.DataGrid.AllowUserToResizeColumns = False
         self.DataGrid.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Right

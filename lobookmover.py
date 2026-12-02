@@ -1107,7 +1107,7 @@ class UndoMover(BookMover):
                 File.Move(book.FilePath, path)
                 book.FilePath = path
 
-            self.logger.Add("moved", self.report_book_name, "back to: " + path)
+            self.logger.Add("moved", self.report_book_name, "back to: " + path, self.profile.Name)
             return MoveResult.Success
 
         except Exception, ex:
