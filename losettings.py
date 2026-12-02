@@ -31,7 +31,8 @@ import System
 clr.AddReference("System.Xml")
 
 from System import Convert
-from System.IO import File, StreamReader, StreamWriter
+from System.IO import File, StreamReader, StreamWriter, MemoryStream
+from System.Text import Encoding
 from System.Xml import XmlDocument, XmlWriter, XmlWriterSettings
 
 from System.Windows.Forms import MessageBox, MessageBoxIcon, MessageBoxButtons
@@ -485,13 +486,15 @@ def save_profiles(file_path, profiles, lastused=""):
     try:
         xSettings = XmlWriterSettings()
         xSettings.Indent = True
-        with XmlWriter.Create(file_path, xSettings) as writer:
+        stream = MemoryStream()
+        with XmlWriter.Create(stream, xSettings) as writer:
             writer.WriteStartElement("Profiles")
             if lastused:
                 writer.WriteAttributeString("LastUsed", ",".join(lastused))
             for profile in profiles:
                 profiles[profile].save_to_xml(writer)
             writer.WriteEndElement()
+        write_if_changed(file_path, stream.ToArray())
     except Exception, ex:
         MessageBox.Show("An error occured writing the settings file. The error was:\n\n" + ex.message, "Error saving settings file", MessageBoxButtons.OK, MessageBoxIcon.Error)
 
@@ -513,8 +516,28 @@ def save_profile(file_path, profile):
 
 
 def save_last_used(file_path, lastused):
-    "Saves the lastused profiles to the xml file."""
+    """Saves the lastused profiles to the xml file, if they changed."""
     x = XmlDocument()
     x.Load(file_path)
-    x.DocumentElement.SetAttribute("LastUsed", ",".join(lastused))
+    value = ",".join(lastused)
+    if x.DocumentElement.GetAttribute("LastUsed") == value:
+        return
+    x.DocumentElement.SetAttribute("LastUsed", value)
     x.Save(file_path)
+
+
+def xml_body(data):
+    """The text of an xml file without its BOM, xml declaration and line-ending differences."""
+    text = Encoding.UTF8.GetString(data).lstrip(u"\ufeff").replace("\r\n", "\n")
+    if text.startswith("<?xml"):
+        text = text[text.index("?>") + 2:]
+    return text.strip()
+
+
+def write_if_changed(file_path, data):
+    """Writes data (bytes) to file_path unless the file already holds the same xml.
+    Saving the settings unchanged would only bump the file's date and churn backups."""
+    if File.Exists(file_path) and xml_body(File.ReadAllBytes(file_path)) == xml_body(data):
+        return False
+    File.WriteAllBytes(file_path, data)
+    return True
