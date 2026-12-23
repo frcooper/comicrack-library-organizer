@@ -141,8 +141,63 @@ class ModeText(object):
 
 
 
+class ReplacedFile(object):
+    """An existing file that is being overwritten.
+
+    The file is renamed aside in its own folder, and only goes to the recycle bin once the new file is in its place.
+    If the new file never arrives the old one can be put back.
+    """
+
+    #A different extension, so that ComicRack's folder watcher doesn't point the library book at the renamed file.
+    EXTENSION = ".replaced"
+
+
+    def __init__(self, path):
+        """Renames the file aside. Raises an exception, with the file untouched, if that is not possible."""
+        self.path = path
+        self.aside_path = self.create_aside_path(path)
+        #Set once the new file is in place. From then on the old file must not be put back.
+        self.new_file_in_place = False
+        File.Move(path, self.aside_path)
+
+
+    def create_aside_path(self, path):
+        folder = Path.GetDirectoryName(path)
+        name = Path.GetFileName(path)
+
+        for i in range(100):
+            extension = self.EXTENSION
+            if i:
+                extension += str(i)
+
+            room = 259 - len(Path.Combine(folder, extension))
+            if room < 1:
+                break
+
+            aside_path = Path.Combine(folder, name[:room] + extension)
+            if not File.Exists(aside_path):
+                return aside_path
+
+        raise IOException("Could not find a temporary name for the existing file")
+
+
+    def restore(self, source_path):
+        """Puts the old file back.
+        source_path->The file that should have replaced it, or None if it was going to be created.
+        """
+        #A failed copy or image save can leave part of a file behind. Never delete it if it could be the only copy.
+        if File.Exists(self.path) and (source_path is None or File.Exists(source_path)):
+            File.Delete(self.path)
+        File.Move(self.aside_path, self.path)
+
+
+    def recycle(self):
+        FileIO.FileSystem.DeleteFile(self.aside_path, FileIO.UIOption.OnlyErrorDialogs, FileIO.RecycleOption.SendToRecycleBin)
+
+
+
 class BookMover(object):
-    
+
     def __init__(self, worker, form, logger):
         self.worker = worker
         self.form = form
@@ -459,6 +514,9 @@ class BookMover(object):
         else:
             self.report_book_name = book.Caption
 
+        replaced = None
+        on_file_in_place = None
+
         #Since the duplicate is checked for last in the orginal process_book function there is no need to check for path errors.
         if File.Exists(full_path) or full_path in self.MovedBooks:
 
@@ -513,28 +571,26 @@ class BookMover(object):
 
                         self.MovedBooks.append(full_path)
                         return MoveResult.Success
-                    else:
-                        if self.profile.CopyReadPercentage and type(oldbook) is not FileInfo:
-                            book.LastPageRead = oldbook.LastPageRead
-                        FileIO.FileSystem.DeleteFile(full_path, FileIO.UIOption.OnlyErrorDialogs, FileIO.RecycleOption.SendToRecycleBin)
+
+                    replaced = ReplacedFile(full_path)
 
                 except Exception, ex:
                     self.logger.Add("Failed", self.report_book_name, "Failed to overwrite " + full_path + ". The error was: " + str(ex))
                     return MoveResult.Failed
 
-                #Since we are only working with images there is no need to remove a book from the library
-                if book.FilePath and type(oldbook) is not FileInfo:
-                        ComicRack.App.RemoveBook(oldbook)
-
-                return self.process_duplicate_book(book_to_move)
+                on_file_in_place = lambda: self.replace_book(replaced, oldbook, book)
 
         old_folder_path = book.FileDirectory
-        
-        if book.FilePath:
-            result = self.move_book(book, full_path)
-            
+        source_path = book.FilePath or None
+
+        if source_path:
+            result = self.move_book(book, full_path, on_file_in_place)
+
         else:
-            result = self.create_fileless_image(book, full_path)
+            result = self.create_fileless_image(book, full_path, on_file_in_place)
+
+        if replaced is not None:
+            self.finish_overwrite(replaced, source_path)
 
         if self.profile.RemoveEmptyFolder and self.profile.Mode == Mode.Move:
             if old_folder_path:
@@ -553,11 +609,57 @@ class BookMover(object):
         return result
 
 
-    def move_book(self, book, path):
+    def replace_book(self, replaced, oldbook, book):
+        """Called when an overwrite has put the new file in place. Takes the book it replaced out of the library.
+
+        This has to run before the new book gets its new path, because ComicRack looks books up by path and removing a
+        book also removes whatever is stored under its path.
+        """
+        replaced.new_file_in_place = True
+
+        if type(oldbook) is FileInfo:
+            return
+
+        try:
+            #A book that isn't in the library is only a path when undoing.
+            if self.profile.CopyReadPercentage and type(book) is not str:
+                book.LastPageRead = oldbook.LastPageRead
+
+            #Since we are only working with images there is no need to remove a book from the library
+            if type(book) is str or book.FilePath:
+                ComicRack.App.RemoveBook(oldbook)
+
+        except Exception, ex:
+            self.failed_or_skipped = True
+            self.logger.Add("Warning", replaced.path, "The file was overwritten but its old book could not be updated in the library. The error was: " + str(ex))
+
+
+    def finish_overwrite(self, replaced, source_path):
+        """Recycles the overwritten file if the new file is in place, otherwise puts it back."""
+        if replaced.new_file_in_place:
+            try:
+                replaced.recycle()
+            except Exception, ex:
+                self.failed_or_skipped = True
+                self.logger.Add("Warning", replaced.path, "The file was overwritten but the old copy could not be deleted. It is still at: " + replaced.aside_path + ". The error was: " + str(ex))
+            return
+
+        try:
+            replaced.restore(source_path)
+        except Exception, ex:
+            self.logger.Add("Failed", replaced.path, "The existing file could not be put back. It is now at: " + replaced.aside_path + ". The error was: " + str(ex))
+
+
+    def move_book(self, book, path, on_file_in_place=None):
+        """Moves or copies the book.
+        on_file_in_place->Optional function to call once the file is at path, before the library is updated.
+        """
         #Finally actually move the book
         try:
             if self.profile.Mode == Mode.Move:
                 File.Move(book.FilePath, path)
+                if on_file_in_place is not None:
+                    on_file_in_place()
                 self.undo_collection.append(book.FilePath, path, self.profile.Name)
                 book.FilePath = path
 
@@ -567,6 +669,8 @@ class BookMover(object):
 
             elif self.profile.Mode == Mode.Copy:
                 File.Copy(book.FilePath, path)
+                if on_file_in_place is not None:
+                    on_file_in_place()
                 if self.profile.CopyMode:
                     newbook = ComicRack.App.AddNewBook(False)
                     newbook.FilePath = path
@@ -579,7 +683,7 @@ class BookMover(object):
             return MoveResult.Failed
 
 
-    def create_fileless_image(self, book, path):
+    def create_fileless_image(self, book, path, on_file_in_place=None):
         #Finally actually move the book
         try:            
             image = ComicRack.App.GetComicThumbnail(book, 0)
@@ -596,6 +700,8 @@ class BookMover(object):
                 self.MovedBooks.append(path)
             else:
                 image.Save(path, format)
+                if on_file_in_place is not None:
+                    on_file_in_place()
             return MoveResult.Success
 
         except Exception, ex:
@@ -741,8 +847,11 @@ class UndoMover(BookMover):
         self.worker = worker
         self.form = form
         self.undo_collection = undo_collection
-        self.AlwaysDoAction = False
         self.HeldDuplicateBooks = {}
+        self.HeldDuplicateCount = 0
+        self.MovedBooks = []
+        self.always_do_duplicate_action = False
+        self.duplicate_action = None
         self.logger = logger
         self.profiles = profiles
         self.failed_or_skipped = False
@@ -820,132 +929,6 @@ class UndoMover(BookMover):
         return report
 
 
-    def MoveBooks(self):
-
-        success = 0
-        failed = 0
-        skipped = 0
-        count = 0
-        #get a list of the books
-        books, notfound = self.get_library_books()
-
-
-
-        for book in books + notfound:
-            if type(book) == str:
-                path = self.undo_collection[book]
-                oldfile = book
-            else:
-                path = self.undo_collection[book.FilePath]
-                oldfile = book.FilePath
-            count += 1
-
-            if self.worker.CancellationPending:
-                #User pressed cancel
-                skipped = len(books) + len(notfound) - success - failed
-                self.report.Append("\n\nOperation cancelled by user.")
-                break
-
-            if not File.Exists(oldfile):
-                self.report.Append("\n\nFailed to move\n%s\nbecause the file does not exist." % (oldfile))
-                failed += 1
-                self.worker.ReportProgress(count)
-                continue
-
-        
-            if path == oldfile:
-                self.report.Append("\n\nSkipped moving book\n%s\nbecause it is already located at the calculated path." % (oldfile))
-                skipped += 1
-                self.worker.ReportProgress(count)
-                continue
-
-            #Created the directory if need be
-            f = FileInfo(path)
-
-            if f.Exists:
-                self.HeldDuplicateBooks.append(book)
-                count -= 1
-                continue
-
-            d = f.Directory
-            if not d.Exists:
-                d.Create()
-
-            if type(book) == str:
-                oldpath = FileInfo(book).DirectoryName
-            else:
-                oldpath = book.FileDirectory
-
-            result = self.MoveBook(book, path)
-            if result == MoveResult.Success:
-                success += 1
-            
-            elif result == MoveResult.Failed:
-                failed += 1
-            
-            elif result == MoveResult.Skipped:
-                skipped += 1
-
-            
-            #If cleaning directories
-            if self.settings.RemoveEmptyFolder:
-                self.CleanDirectories(DirectoryInfo(oldpath))
-                self.CleanDirectories(DirectoryInfo(f.DirectoryName))
-            self.worker.ReportProgress(count)
-
-        #Deal with the duplicates
-        for book in self.HeldDuplicateBooks[:]:
-            if type(book) == str:
-                path = self.undo_collection[book]
-                oldpath = book
-            else:
-                path = self.undo_collection[book.FilePath]
-                oldpath = book.FilePath
-            count += 1
-
-            if self.worker.CancellationPending:
-                #User pressed cancel
-                skipped = len(books) + len(notfound) - success - failed
-                self.report.Append("\n\nOperation cancelled by user.")
-                break
-
-            #Created the directory if need be
-            f = FileInfo(path)
-
-            d = f.Directory
-            if not d.Exists:
-                d.Create()
-
-            if type(book) == str:
-                oldpath = FileInfo(book).DirectoryName
-            else:
-                oldpath = book.FileDirectory
-
-            result = self.MoveBook(book, path)
-            if result == MoveResult.Success:
-                success += 1
-            
-            elif result == MoveResult.Failed:
-                failed += 1
-            
-            elif result == MoveResult.Skipped:
-                skipped += 1
-
-            
-            #If cleaning directories
-            if self.settings.RemoveEmptyFolder:
-                self.CleanDirectories(DirectoryInfo(oldpath))
-                self.CleanDirectories(DirectoryInfo(f.DirectoryName))
-
-            self.HeldDuplicateBooks.remove(book)
-
-            self.worker.ReportProgress(count)
-
-        #Return the report to the worker thread
-        report = "Successfully moved: %s\nFailed to move: %s\nSkipped: %s" % (success, failed, skipped)
-        return [failed + skipped, report, self.report.ToString()]
-
-
     def process_book(self, book):
         
         if type(book) == str:
@@ -1002,6 +985,9 @@ class UndoMover(BookMover):
 
         self.profile = self.profiles[self.undo_collection.profile(current_path)]
 
+        replaced = None
+        on_file_in_place = None
+
         #Since the duplicate is checked for last in the orginal process_book function there is no need to check for path errors.
         if File.Exists(undo_path):
 
@@ -1015,7 +1001,12 @@ class UndoMover(BookMover):
             rename_filename = Path.GetFileName(rename_path)
         
             if not self.always_do_duplicate_action:
-                result = self.form.Invoke(Func[type(self.profile), type(book), type(oldbook), str, int, DuplicateResult](self.form.ShowDuplicateForm), System.Array[object]([self.profile, book, oldbook, rename_filename, self.HeldDuplicateCount]))
+                #The form shows a book that isn't in the library from its file
+                newbook = book
+                if type(book) == str:
+                    newbook = FileInfo(book)
+
+                result = self.form.Invoke(Func[type(self.profile), type(newbook), type(oldbook), str, int, DuplicateResult](self.form.ShowDuplicateForm), System.Array[object]([self.profile, newbook, oldbook, rename_filename, self.HeldDuplicateCount]))
 
                 self.duplicate_action = result.action
 
@@ -1040,23 +1031,20 @@ class UndoMover(BookMover):
 
             elif self.duplicate_action is DuplicateAction.Overwrite:
                 try:
-                    if self.profile.CopyReadPercentage and type(oldbook) is not FileInfo:
-                        book.LastPageRead = oldbook.LastPageRead
-                    FileIO.FileSystem.DeleteFile(undo_path, FileIO.UIOption.OnlyErrorDialogs, FileIO.RecycleOption.SendToRecycleBin)
+                    replaced = ReplacedFile(undo_path)
 
                 except Exception, ex:
                     self.logger.Add("Failed", self.report_book_name, "Failed to overwrite " + undo_path + ". The error was: " + str(ex))
                     return MoveResult.Failed
 
-                #Since we are only working with images there is no need to remove a book from the library
-                if type(oldbook) is not FileInfo:
-                        ComicRack.App.RemoveBook(oldbook)
-                
-                return self.process_duplicate_book(book, undo_path)
+                on_file_in_place = lambda: self.replace_book(replaced, oldbook, book)
 
         old_folder_path = FileInfo(current_path).DirectoryName
-        
-        result = self.move_book(book, undo_path)
+
+        result = self.move_book(book, undo_path, on_file_in_place)
+
+        if replaced is not None:
+            self.finish_overwrite(replaced, current_path)
 
         if self.profile.RemoveEmptyFolder:
             self.remove_empty_folders(DirectoryInfo(old_folder_path))
@@ -1098,13 +1086,18 @@ class UndoMover(BookMover):
         return None
 
 
-    def move_book(self, book, path):
+    def move_book(self, book, path, on_file_in_place=None):
         #Finally actually move the book
         try:
             if type(book) is str:
                 File.Move(book, path)
             else:
                 File.Move(book.FilePath, path)
+
+            if on_file_in_place is not None:
+                on_file_in_place()
+
+            if type(book) is not str:
                 book.FilePath = path
 
             self.logger.Add("moved", self.report_book_name, "back to: " + path, self.profile.Name)
@@ -1112,87 +1105,6 @@ class UndoMover(BookMover):
 
         except Exception, ex:
             self.logger.Add("Failed", self.report_book_name, "because an error occured. The error was: " + str(ex))
-            return MoveResult.Failed
-
-
-    def MoveBook(self, book, path):
-        """
-        Book is the book to be moved
-        
-        Path is the absolute destination with extension
-        
-        """
-        
-        #Keep the current book path, just incase
-        if type(book) == str:
-            oldpath = book
-        else:
-            oldpath = book.FilePath
-        
-    
-        if File.Exists(path):
-            
-            #Find the existing book if it occurs in the library
-            oldbook = self.FindDuplicate(path)
-
-            if oldbook == None:
-                oldbook = FileInfo(path)
-
-            if type(book) == str:
-                dupbook = FileInfo(book)
-            else:
-                dupbook = book
-            
-            if not self.AlwaysDoAction:
-                
-                renamepath = self.CreateRenamePath(path)
-
-                renamefilename = FileInfo(renamepath).Name
-
-                #Ask the user:
-                result = self.form.Invoke(Func[type(dupbook), type(oldbook), str, int, list](self.form.ShowDuplicateForm), System.Array[object]([dupbook, oldbook, renamefilename, len(self.HeldDuplicateBooks)]))
-                self.Action = result[0]
-                if result[1] == True:
-                    #User checked always do this opperation
-                    self.AlwaysDoAction = True
-            
-            if self.Action == DuplicateResult.Cancel:
-                self.report.Append("\n\nSkipped moving\n%s\nbecause a file already exists at\n%s\nand the user declined to overwrite it." % (oldpath, path))
-                return MoveResult.Skipped
-            
-            elif self.Action == DuplicateResult.Rename:
-                return self.MoveBook(book, renamepath)
-            
-            elif self.Action == DuplicateResult.Overwrite:
-
-                try:
-                    FileIO.FileSystem.DeleteFile(path, FileIO.UIOption.OnlyErrorDialogs, FileIO.RecycleOption.SendToRecycleBin)
-                    #File.Delete(path)
-                except Exception, ex:
-                    self.report.Append("\n\nFailed to delete\n%s. The error was: %s. File\n%s\nwas not moved." % (path, ex, oldpath))
-                    return MoveResult.Failed
-                
-                #if the book is in the library, delete it
-                if oldbook:
-                    ComicRack.App.RemoveBook(oldbook)
-                
-                return self.MoveBook(book, path)
-            
-        
-        #Finally actually move the book
-        try:
-            File.Move(oldpath, path)
-            if not type(book) == str:
-                book.FilePath = path
-            return MoveResult.Success
-        except PathTooLongException:
-            #Too long path. Add a way to ask what path you want to use instead
-            print "path was to long"
-            print oldpath
-            print path
-            return MoveResult.Failed
-        except Exception, ex:
-            self.report.Append("\n\nFailed to move\n%s\nbecause an error occured. The error was: %s. The book was not moved." % (book.FilePath, ex))
             return MoveResult.Failed
 
 
