@@ -961,7 +961,8 @@ class UndoMover(BookMover):
         #Create here because needed for cleaning directories later
         old_folder_path = FileInfo(current_path).DirectoryName
 
-        result = self.create_folder(old_folder_path, book)
+        #The original folder can be gone, for example when it was removed because the move left it empty.
+        result = self.create_folder(Path.GetDirectoryName(undo_path), book)
         if result is not MoveResult.Success:
             return result
 
@@ -1084,6 +1085,20 @@ class UndoMover(BookMover):
             return MoveResult.Skipped
 
         return None
+
+
+    def create_folder(self, folder_path, book):
+        """Creates the folder path. Undo always moves files, so unlike BookMover this ignores the profile's simulate mode.
+
+        Returns MoveResult.Success if the folder exists or was created, MoveResult.Failed if something went wrong.
+        """
+        try:
+            Directory.CreateDirectory(folder_path)
+            return MoveResult.Success
+
+        except Exception, ex:
+            self.logger.Add("Failed to create folder", folder_path, "Book " + self.report_book_name + " was not moved.\nThe error was: " + str(ex))
+            return MoveResult.Failed
 
 
     def move_book(self, book, path, on_file_in_place=None):
